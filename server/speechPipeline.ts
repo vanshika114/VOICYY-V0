@@ -85,30 +85,45 @@ interface CandidateCall<T> {
   run: () => Promise<T>;
 }
 
+// Tracks temporary model overload / 404 cooldowns so subsequent requests route
+// straight to healthy models instead of repeatedly waiting 4-5s on a spiking model.
+const candidateCooldownUntil = new Map<string, number>();
+
 async function runWithFastFailover<T>(
   stageLabel: string,
   candidates: Array<CandidateCall<T>>,
   validateResult: (res: T) => boolean
 ): Promise<T> {
   const errors: string[] = [];
+  const failoverNotes: string[] = [];
   let lastErr: unknown;
 
+  const now = Date.now();
+  const orderedCandidates = [
+    ...candidates.filter((c) => (candidateCooldownUntil.get(c.name) ?? 0) <= now),
+    ...candidates.filter((c) => (candidateCooldownUntil.get(c.name) ?? 0) > now),
+  ];
+
   // Pass 1: try every candidate once quickly so a single overloaded/503 model fails over immediately
-  // Pass 2: if all failed with transient/retryable errors, wait briefly with jitter and retry each once
-  for (let pass = 1; pass <= 2; pass++) {
-    if (pass === 2) {
-      const delay = 1000 + Math.floor(Math.random() * 500);
+  // Pass 2 & 3: if all failed with transient/retryable errors, wait with exponential backoff + jitter
+  for (let pass = 1; pass <= 3; pass++) {
+    if (pass > 1) {
+      const baseDelay = pass === 2 ? 1200 : 3000;
+      const delay = baseDelay + Math.floor(Math.random() * 600);
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
 
     let anyRetryable = false;
-    for (const candidate of candidates) {
+    for (const candidate of orderedCandidates) {
       const start = Date.now();
       try {
         const res = await candidate.run();
         if (validateResult(res)) {
+          candidateCooldownUntil.delete(candidate.name);
+          const noteSuffix =
+            failoverNotes.length > 0 ? ` after failover (${failoverNotes.join(', ')})` : '';
           console.info(
-            `[VOICYY speechPipeline] ${stageLabel} succeeded via ${candidate.name} (pass ${pass}) in ${Date.now() - start}ms`
+            `[VOICYY speechPipeline] ${stageLabel} completed via ${candidate.name} (pass ${pass}, ${Date.now() - start}ms)${noteSuffix}`
           );
           return res;
         }
@@ -116,23 +131,21 @@ async function runWithFastFailover<T>(
         lastErr = err;
         const elapsed = Date.now() - start;
         const shortErr = err instanceof Error ? err.message.slice(0, 140) : String(err);
-        if (pass === 2) {
+        if (pass === 3) {
           errors.push(`${candidate.model}: ${shortErr}`);
         }
         if (isModelNotFoundError(err)) {
-          console.warn(`[VOICYY speechPipeline] ${stageLabel} ${candidate.name} not found (${elapsed}ms), skipping`);
+          candidateCooldownUntil.set(candidate.name, Date.now() + 60 * 60 * 1000);
+          failoverNotes.push(`${candidate.name}:404@${elapsed}ms`);
           continue;
         }
         if (isRetryableError(err)) {
           anyRetryable = true;
-          console.warn(
-            `[VOICYY speechPipeline] ${stageLabel} ${candidate.name} transient error (${elapsed}ms, pass ${pass}): ${shortErr}`
-          );
+          candidateCooldownUntil.set(candidate.name, Date.now() + 2 * 60 * 1000);
+          failoverNotes.push(`${candidate.name}:busy@${elapsed}ms`);
           continue;
         }
-        console.warn(
-          `[VOICYY speechPipeline] ${stageLabel} ${candidate.name} failed (${elapsed}ms, pass ${pass}): ${shortErr}`
-        );
+        failoverNotes.push(`${candidate.name}:skipped@${elapsed}ms`);
         if (pass === 1) {
           errors.push(`${candidate.model}: ${shortErr}`);
         }
@@ -145,6 +158,9 @@ async function runWithFastFailover<T>(
     }
   }
 
+  console.error(
+    `[VOICYY speechPipeline] ${stageLabel} exhausted all candidates: ${errors.join(' | ')}`
+  );
   if (errors.length > 0) {
     throw new Error(`${stageLabel} failed across fallback models (${errors.join(' | ')})`);
   }
@@ -270,11 +286,10 @@ export async function processVoiceResponse(
       ];
 
       const sttCandidates: Array<{ client: GoogleGenAI; model: string; name: string }> = [
-        { client: aiDefault, model: 'gemini-3.5-transcribe', name: 'STT(gemini-3.5-transcribe)' },
-        { client: aiBeta, model: 'gemini-4-hydrogen', name: 'STT(gemini-4-hydrogen/v1beta)' },
-        { client: aiBeta, model: 'gemini-2.5-flash', name: 'STT(gemini-2.5-flash/v1beta)' },
-        { client: aiBeta, model: 'gemini-3.1-flash-lite', name: 'STT(gemini-3.1-flash-lite/v1beta)' },
         { client: aiBeta, model: 'gemini-3.5-transcribe', name: 'STT(gemini-3.5-transcribe/v1beta)' },
+        { client: aiBeta, model: 'gemini-3.1-flash-lite', name: 'STT(gemini-3.1-flash-lite/v1beta)' },
+        { client: aiBeta, model: 'gemini-2.5-flash', name: 'STT(gemini-2.5-flash/v1beta)' },
+        { client: aiBeta, model: 'gemini-4-hydrogen', name: 'STT(gemini-4-hydrogen/v1beta)' },
       ];
 
       const sttResponse = await runWithFastFailover(
@@ -344,12 +359,20 @@ export async function processVoiceResponse(
       shouldTranslate
         ? `3. Faithfully translate the full meaning of the transcript into ${targetLanguageLabel}, preserving tone, punctuation, and details without omitting or summarizing anything.`
         : `3. Return an empty string for translatedText because translated captions are disabled.`,
+      `Return ONLY valid JSON with keys: detectedLanguage, codeSwitchingDetected, translatedText.`,
     ].join('\n');
 
-    const translationCandidates: Array<{ client: GoogleGenAI; model: string; name: string }> = [
-      { client: aiBeta, model: 'gemini-4-hydrogen', name: 'Translate(gemini-4-hydrogen/v1beta)' },
-      { client: aiBeta, model: 'gemini-2.5-flash', name: 'Translate(gemini-2.5-flash/v1beta)' },
-      { client: aiBeta, model: 'gemini-3.1-flash-lite', name: 'Translate(gemini-3.1-flash-lite/v1beta)' },
+    const translationCandidates: Array<{
+      client: GoogleGenAI;
+      model: string;
+      name: string;
+      useJsonMode: boolean;
+    }> = [
+      { client: aiBeta, model: 'gemini-3.1-flash-lite', name: 'Translate(gemini-3.1-flash-lite/v1beta)', useJsonMode: true },
+      { client: aiBeta, model: 'gemini-2.5-flash', name: 'Translate(gemini-2.5-flash/v1beta)', useJsonMode: true },
+      { client: aiBeta, model: 'gemini-4-hydrogen', name: 'Translate(gemini-4-hydrogen/v1beta)', useJsonMode: true },
+      { client: aiDefault, model: 'gemini-3.1-flash-lite', name: 'Translate(gemini-3.1-flash-lite/v1)', useJsonMode: false },
+      { client: aiDefault, model: 'gemini-2.5-flash', name: 'Translate(gemini-2.5-flash/v1)', useJsonMode: false },
     ];
 
     const analysisResponse = await runWithFastFailover(
@@ -361,30 +384,34 @@ export async function processVoiceResponse(
           c.client.models.generateContent({
             model: c.model,
             contents: translationPrompt,
-            config: {
-              ...(c.model === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : {}),
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  detectedLanguage: {
-                    type: Type.STRING,
-                    description: 'One of: en, hi, en-hi-mixed, unknown',
+            ...(c.useJsonMode
+              ? {
+                  config: {
+                    ...(c.model === 'gemini-4-hydrogen'
+                      ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                      : {}),
+                    responseMimeType: 'application/json',
+                    responseSchema: {
+                      type: Type.OBJECT,
+                      properties: {
+                        detectedLanguage: {
+                          type: Type.STRING,
+                          description: 'One of: en, hi, en-hi-mixed, unknown',
+                        },
+                        codeSwitchingDetected: {
+                          type: Type.BOOLEAN,
+                          description: 'True when both English and Hindi are present in the transcript.',
+                        },
+                        translatedText: {
+                          type: Type.STRING,
+                          description: `Faithful translation into ${targetLanguageLabel}, or empty string if disabled.`,
+                        },
+                      },
+                      required: ['detectedLanguage', 'codeSwitchingDetected', 'translatedText'],
+                    },
                   },
-                  codeSwitchingDetected: {
-                    type: Type.BOOLEAN,
-                    description: 'True when both English and Hindi are present in the transcript.',
-                  },
-                  translatedText: {
-                    type: Type.STRING,
-                    description: `Faithful translation into ${targetLanguageLabel}, or empty string if disabled.`,
-                  },
-                },
-                required: ['detectedLanguage', 'codeSwitchingDetected', 'translatedText'],
-              },
-            },
+                }
+              : {}),
           }),
       })),
       (res) => Boolean(res?.text?.trim())
